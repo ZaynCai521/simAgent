@@ -16,10 +16,12 @@ agent loop
 
 
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
 
 
-tools = []
-tool_registry = {}
+tool_definitions = []
+tool_handlers = {}
 
 
 class Tool:
@@ -28,9 +30,9 @@ class Tool:
         self.description = description
         self.properties = properties
         self.required = required
-        self.__post_init__()
+        self._validate()
 
-    def __post_init__(self):
+    def _validate(self):
         if not isinstance(self.name, str):
             raise TypeError("self.name must be a str.")
         if not isinstance(self.description, str):
@@ -41,7 +43,7 @@ class Tool:
             raise TypeError("self.required must be a list.")
 
 
-def tool_register(tool_obj, func):
+def register_tool(tool_obj, func):
     if not isinstance(tool_obj, Tool):
         raise TypeError("Invalid tool object.")
     tool = {
@@ -56,23 +58,23 @@ def tool_register(tool_obj, func):
             },
         },
     }
-    tools.append(tool)
-    tool_registry[tool_obj.name] = func
+    tool_definitions.append(tool)
+    tool_handlers[tool_obj.name] = func
 
 
-def call_llm(message, tools=None):
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+def request_chat_completion(user_prompt, tool_definitions=None):
+    client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
 
     response = client.chat.completions.create(
         model="deepseek-flash",
-        messages=[{"role": "user", "content": message}],
-        tools=tools,
+        messages=[{"role": "user", "content": user_prompt}],
+        tools=tool_definitions,
         tool_choice="auto",
         extra_body={"thinking": {"type": "disabled"}},
     )
 
-    message = response.choices[0].message
-    return message
+    assistant_message = response.choices[0].message
+    return assistant_message
 
 
 def create_file(filename, content):
@@ -80,7 +82,7 @@ def create_file(filename, content):
         f.write(content)
 
 
-def pre_loop():
+def register_default_tools():
     create_file_obj = Tool(
         "create_file",
         "Create a file in the current directory",
@@ -90,27 +92,27 @@ def pre_loop():
         },
         ["filename", "content"],
     )
-    
-    tool_register(create_file_obj, create_file) 
+
+    register_tool(create_file_obj, create_file)
 
 
 def run_agent():
-    pre_loop()
+    register_default_tools()
     while True:
         prompt = input("prompt: ")
         if prompt == "exit":
             break
 
-        message = call_llm(prompt, tools)
+        assistant_message = request_chat_completion(prompt, tool_definitions)
 
-        if message.tool_calls:
-            tool_call = message.tool_calls[0]
+        if assistant_message.tool_calls:
+            tool_call = assistant_message.tool_calls[0]
             arguments = json.loads(tool_call.function.arguments)
             func_name = tool_call.function.name
-            func = tool_registry[func_name]
+            func = tool_handlers[func_name]
             func(**arguments)
         else:
-            print(message.content)
+            print(assistant_message.content)
 
 
 if __name__ == "__main__":
