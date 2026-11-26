@@ -15,11 +15,6 @@ agent loop
 """
 
 
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
-if not DEEPSEEK_API_KEY:
-    raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
-
-
 tool_definitions = []
 tool_handlers = {}
 
@@ -34,18 +29,33 @@ class Tool:
 
     def _validate(self):
         if not isinstance(self.name, str):
-            raise TypeError("self.name must be a str.")
+            raise TypeError("name must be a string.")
+        if not self.name.strip():
+            raise ValueError("name must not be empty.")
         if not isinstance(self.description, str):
-            raise TypeError("self.description must be a str.")
+            raise TypeError("description must be a string.")
+        if not self.description.strip():
+            raise ValueError("description must not be empty.")
         if not isinstance(self.properties, dict):
-            raise TypeError("self.properties must be a dict.")
+            raise TypeError("properties must be a dictionary.")
         if not isinstance(self.required, list):
-            raise TypeError("self.required must be a list.")
+            raise TypeError("required must be a list.")
+        if not all(isinstance(field, str) for field in self.required):
+            raise TypeError("every item in required must be a string.")
+        unknown_fields = set(self.required) - self.properties.keys()
+        if unknown_fields:
+            raise ValueError(
+                f"required fields must exist in properties: {sorted(unknown_fields)}"
+            )
 
 
 def register_tool(tool_obj, func):
     if not isinstance(tool_obj, Tool):
-        raise TypeError("Invalid tool object.")
+        raise TypeError("tool_obj must be a Tool instance.")
+    if not callable(func):
+        raise TypeError("func must be callable.")
+    if tool_obj.name in tool_handlers:
+        raise ValueError(f"tool is already registered: {tool_obj.name}")
     tool = {
         "type": "function",
         "function": {
@@ -63,7 +73,11 @@ def register_tool(tool_obj, func):
 
 
 def request_chat_completion(user_prompt, tool_definitions=None):
-    client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
+
+    client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
 
     response = client.chat.completions.create(
         model="deepseek-flash",
@@ -78,8 +92,11 @@ def request_chat_completion(user_prompt, tool_definitions=None):
 
 
 def create_file(filename, content):
-    with open(filename, mode="x", encoding="utf-8") as f:
-        f.write(content)
+    try:
+        with open(filename, mode="x", encoding="utf-8") as f:
+            f.write(content)
+    except FileExistsError as exc:
+        raise FileExistsError(f"文件已存在：{filename}") from exc
 
 
 def register_default_tools():
@@ -107,10 +124,31 @@ def run_agent():
 
         if assistant_message.tool_calls:
             tool_call = assistant_message.tool_calls[0]
-            arguments = json.loads(tool_call.function.arguments)
             func_name = tool_call.function.name
-            func = tool_handlers[func_name]
-            func(**arguments)
+            try:
+                arguments = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError as exc:
+                print(f"工具参数不是有效的 JSON：{exc}")
+                continue
+
+            if not isinstance(arguments, dict):
+                print("工具参数必须是 JSON 对象。")
+                continue
+
+            try:
+                func = tool_handlers[func_name]
+            except KeyError:
+                print(f"模型请求了未注册的工具：{func_name}")
+                continue
+
+            try:
+                func(**arguments)
+            except FileExistsError as exc:
+                print(exc)
+            except OSError as exc:
+                print(f"文件操作失败：{exc}")
+            except TypeError as exc:
+                print(f"工具参数不匹配：{exc}")
         else:
             print(assistant_message.content)
 
