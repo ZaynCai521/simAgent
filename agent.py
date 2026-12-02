@@ -72,7 +72,7 @@ def register_tool(tool_obj, func):
     tool_handlers[tool_obj.name] = func
 
 
-def request_chat_completion(user_prompt, tool_definitions=None):
+def request_chat_completion(messages, tool_definitions=None):
     api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
         raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
@@ -81,7 +81,7 @@ def request_chat_completion(user_prompt, tool_definitions=None):
 
     response = client.chat.completions.create(
         model="deepseek-flash",
-        messages=[{"role": "user", "content": user_prompt}],
+        messages=messages,
         tools=tool_definitions,
         tool_choice="auto",
         extra_body={"thinking": {"type": "disabled"}},
@@ -97,6 +97,27 @@ def create_file(filename, content):
             f.write(content)
     except FileExistsError as exc:
         raise FileExistsError(f"文件已存在：{filename}") from exc
+    return f"文件已创建：{filename}"
+
+
+def serialize_assistant_message(assistant_message):
+    message = {
+        "role": "assistant",
+        "content": assistant_message.content,
+    }
+    if assistant_message.tool_calls:
+        message["tool_calls"] = [
+            {
+                "id": tool_call.id,
+                "type": tool_call.type,
+                "function": {
+                    "name": tool_call.function.name,
+                    "arguments": tool_call.function.arguments,
+                },
+            }
+            for tool_call in assistant_message.tool_calls
+        ]
+    return message
 
 
 def register_default_tools():
@@ -115,40 +136,45 @@ def register_default_tools():
 
 def run_agent():
     register_default_tools()
+    messages = []
+
     while True:
         prompt = input("prompt: ")
         if prompt == "exit":
             break
 
-        assistant_message = request_chat_completion(prompt, tool_definitions)
+        messages.append({"role": "user", "content": prompt})
+        assistant_message = request_chat_completion(messages, tool_definitions)
+        messages.append(serialize_assistant_message(assistant_message))
 
         if assistant_message.tool_calls:
-            tool_call = assistant_message.tool_calls[0]
-            func_name = tool_call.function.name
-            try:
-                arguments = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError as exc:
-                print(f"工具参数不是有效的 JSON：{exc}")
-                continue
+            for tool_call in assistant_message.tool_calls:
+                func_name = tool_call.function.name
+                try:
+                    arguments = json.loads(tool_call.function.arguments)
+                    if not isinstance(arguments, dict):
+                        raise ValueError("工具参数必须是 JSON 对象。")
+                    func = tool_handlers[func_name]
+                    result = func(**arguments)
+                    tool_result = {"ok": True, "result": result}
+                except json.JSONDecodeError as exc:
+                    tool_result = {"ok": False, "error": f"工具参数不是有效的 JSON：{exc}"}
+                except KeyError:
+                    tool_result = {"ok": False, "error": f"模型请求了未注册的工具：{func_name}"}
+                except FileExistsError as exc:
+                    tool_result = {"ok": False, "error": str(exc)}
+                except OSError as exc:
+                    tool_result = {"ok": False, "error": f"文件操作失败：{exc}"}
+                except (TypeError, ValueError) as exc:
+                    tool_result = {"ok": False, "error": f"工具参数无效：{exc}"}
 
-            if not isinstance(arguments, dict):
-                print("工具参数必须是 JSON 对象。")
-                continue
-
-            try:
-                func = tool_handlers[func_name]
-            except KeyError:
-                print(f"模型请求了未注册的工具：{func_name}")
-                continue
-
-            try:
-                func(**arguments)
-            except FileExistsError as exc:
-                print(exc)
-            except OSError as exc:
-                print(f"文件操作失败：{exc}")
-            except TypeError as exc:
-                print(f"工具参数不匹配：{exc}")
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
         else:
             print(assistant_message.content)
 
