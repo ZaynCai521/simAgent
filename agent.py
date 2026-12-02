@@ -17,6 +17,13 @@ agent loop
 
 tool_definitions = []
 tool_handlers = {}
+MAX_MESSAGES = 100
+
+
+def append_message(messages, message):
+    messages.append(message)
+    if len(messages) > MAX_MESSAGES:
+        del messages[:-MAX_MESSAGES]
 
 
 class Tool:
@@ -143,9 +150,9 @@ def run_agent():
         if prompt == "exit":
             break
 
-        messages.append({"role": "user", "content": prompt})
+        append_message(messages, {"role": "user", "content": prompt})
         assistant_message = request_chat_completion(messages, tool_definitions)
-        messages.append(serialize_assistant_message(assistant_message))
+        append_message(messages, serialize_assistant_message(assistant_message))
 
         if assistant_message.tool_calls:
             for tool_call in assistant_message.tool_calls:
@@ -168,7 +175,8 @@ def run_agent():
                 except (TypeError, ValueError) as exc:
                     tool_result = {"ok": False, "error": f"工具参数无效：{exc}"}
 
-                messages.append(
+                append_message(
+                    messages,
                     {
                         "role": "tool",
                         "tool_call_id": tool_call.id,
