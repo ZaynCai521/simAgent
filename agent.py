@@ -95,7 +95,12 @@ def request_chat_completion(messages, tool_definitions=None):
     )
 
     assistant_message = response.choices[0].message
-    return assistant_message
+    usage = response.usage
+    token_usage = {
+        "input": getattr(usage, "prompt_tokens", None),
+        "output": getattr(usage, "completion_tokens", None),
+    }
+    return assistant_message, token_usage
 
 
 def create_file(filename, content):
@@ -151,8 +156,20 @@ def run_agent():
             break
 
         append_message(messages, {"role": "user", "content": prompt})
-        assistant_message = request_chat_completion(messages, tool_definitions)
+        assistant_message, token_usage = request_chat_completion(
+            messages, tool_definitions
+        )
         append_message(messages, serialize_assistant_message(assistant_message))
+
+        if assistant_message.content:
+            print(assistant_message.content)
+        input_tokens = token_usage["input"]
+        output_tokens = token_usage["output"]
+        print(
+            "[tokens] "
+            f"input={input_tokens if input_tokens is not None else 'unknown'}, "
+            f"output={output_tokens if output_tokens is not None else 'unknown'}"
+        )
 
         if assistant_message.tool_calls:
             for tool_call in assistant_message.tool_calls:
@@ -183,9 +200,6 @@ def run_agent():
                         "content": json.dumps(tool_result, ensure_ascii=False),
                     }
                 )
-        else:
-            print(assistant_message.content)
-
 
 if __name__ == "__main__":
     run_agent()
