@@ -1,6 +1,8 @@
 import os
 import json
-from openai import OpenAI
+import shlex
+from pathlib import Path
+from openai import OpenAI, OpenAIError
 
 """
 user input
@@ -20,10 +22,46 @@ tool_handlers = {}
 MAX_MESSAGES = 100
 
 
-def append_message(messages, message):
+def append_message(messages, message, max_messages=MAX_MESSAGES):
     messages.append(message)
-    if len(messages) > MAX_MESSAGES:
-        del messages[:-MAX_MESSAGES]
+    if len(messages) > max_messages:
+        del messages[:-max_messages]
+
+
+def create_client():
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
+    return OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+
+
+def upload_file(file_path):
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到文件：{path}")
+    if path.suffix.lower() == ".pdf":
+        raise ValueError("user_data 不支持 PDF；PDF 需要 text_recognition purpose。")
+    if path.stat().st_size > 32 * 1024 * 1024:
+        raise ValueError("user_data 文件不能超过 32 MiB。")
+
+    client = create_client()
+    with path.open("rb") as file_obj:
+        # 上传成功后，DeepSeek 会在返回对象中提供该文件的 ID。
+        uploaded = client.files.create(file=file_obj, purpose="user_data")
+    return uploaded
+
+
+def create_uploaded_files_message(file_ids):
+    if not file_ids:
+        return None
+    content = [
+        {"type": "file", "file_id": file_id}
+        for file_id in file_ids
+    ]
+    content.append(
+        {"type": "text", "text": "请将附件作为本对话可供查询的参考资料。"}
+    )
+    return {"role": "user", "content": content}
 
 
 class Tool:
@@ -80,11 +118,7 @@ def register_tool(tool_obj, func):
 
 
 def request_chat_completion(messages, tool_definitions=None):
-    api_key = os.getenv("DEEPSEEK_API_KEY")
-    if not api_key:
-        raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
-
-    client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+    client = create_client()
 
     response = client.chat.completions.create(
         model="deepseek-flash",
@@ -149,17 +183,62 @@ def register_default_tools():
 def run_agent():
     register_default_tools()
     messages = []
+    uploaded_file_ids = []
+    history_limit = MAX_MESSAGES
 
     while True:
         prompt = input("prompt: ")
         if prompt == "exit":
             break
 
-        append_message(messages, {"role": "user", "content": prompt})
-        assistant_message, token_usage = request_chat_completion(
-            messages, tool_definitions
+        if prompt == "/unload":
+            uploaded_file_ids.clear()
+            history_limit = MAX_MESSAGES
+            print("已从后续请求中移除文件引用；远端文件仍保留在 DeepSeek Files 中。")
+            continue
+
+        if prompt == "/upload" or prompt.startswith("/upload "):
+            try:
+                command = shlex.split(prompt)
+                if len(command) != 2:
+                    raise ValueError("用法：/upload <文件路径>")
+                if len(uploaded_file_ids) >= 20:
+                    raise ValueError("单次请求最多引用 20 个文件。")
+                uploaded = upload_file(command[1])
+                # 保存服务端返回的文件 ID，后续请求用它引用文件。
+                uploaded_file_ids.append(uploaded.id)
+                history_limit = MAX_MESSAGES - 1
+                if len(messages) > history_limit:
+                    del messages[:-history_limit]
+                print(f"文件已上传并加入对话：{uploaded.filename} ({uploaded.id})")
+            except (OSError, ValueError) as exc:
+                print(f"文件上传失败：{exc}")
+            except Exception as exc:
+                print(f"文件上传失败：{exc}")
+            continue
+
+        append_message(
+            messages,
+            {"role": "user", "content": prompt},
+            max_messages=history_limit,
         )
-        append_message(messages, serialize_assistant_message(assistant_message))
+        request_messages = []
+        files_message = create_uploaded_files_message(uploaded_file_ids)
+        if files_message:
+            request_messages.append(files_message)
+        request_messages.extend(messages)
+        try:
+            assistant_message, token_usage = request_chat_completion(
+                request_messages, tool_definitions
+            )
+        except OpenAIError as exc:
+            print(f"API 请求失败：{exc}")
+            continue
+        append_message(
+            messages,
+            serialize_assistant_message(assistant_message),
+            max_messages=history_limit,
+        )
 
         if assistant_message.content:
             print(assistant_message.content)
@@ -198,7 +277,8 @@ def run_agent():
                         "role": "tool",
                         "tool_call_id": tool_call.id,
                         "content": json.dumps(tool_result, ensure_ascii=False),
-                    }
+                    },
+                    max_messages=history_limit,
                 )
 
 if __name__ == "__main__":
