@@ -51,16 +51,12 @@ def upload_file(file_path):
     return uploaded
 
 
-def create_uploaded_files_message(file_ids):
-    if not file_ids:
-        return None
+def create_uploaded_files_message(file_ids, prompt):
     content = [
         {"type": "file", "file_id": file_id}
         for file_id in file_ids
     ]
-    content.append(
-        {"type": "text", "text": "请将附件作为本对话可供查询的参考资料。"}
-    )
+    content.append({"type": "text", "text": prompt})
     return {"role": "user", "content": content}
 
 
@@ -193,7 +189,6 @@ def run_agent():
 
         if prompt == "/unload":
             uploaded_file_ids.clear()
-            history_limit = MAX_MESSAGES
             print("已从后续请求中移除文件引用；远端文件仍保留在 DeepSeek Files 中。")
             continue
 
@@ -207,9 +202,6 @@ def run_agent():
                 uploaded = upload_file(command[1])
                 # 保存服务端返回的文件 ID，后续请求用它引用文件。
                 uploaded_file_ids.append(uploaded.id)
-                history_limit = MAX_MESSAGES - 1
-                if len(messages) > history_limit:
-                    del messages[:-history_limit]
                 print(f"文件已上传并加入对话：{uploaded.filename} ({uploaded.id})")
             except (OSError, ValueError) as exc:
                 print(f"文件上传失败：{exc}")
@@ -222,11 +214,13 @@ def run_agent():
             {"role": "user", "content": prompt},
             max_messages=history_limit,
         )
-        request_messages = []
-        files_message = create_uploaded_files_message(uploaded_file_ids)
-        if files_message:
-            request_messages.append(files_message)
-        request_messages.extend(messages)
+        request_messages = list(messages)
+        if uploaded_file_ids:
+            request_messages[-1] = create_uploaded_files_message(
+                uploaded_file_ids, prompt
+            )
+        # print("[request_messages] 即将发送给 API 的消息：")
+        # print(json.dumps(request_messages, ensure_ascii=False, indent=2))
         try:
             assistant_message, token_usage = request_chat_completion(
                 request_messages, tool_definitions
