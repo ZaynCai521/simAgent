@@ -141,6 +141,94 @@ def test_tool_failure_is_returned_to_model_then_loop_finishes():
     assert len(fake_model.requests) == 2
 
 
+def test_tool_runtime_error_is_returned_to_model_then_loop_finishes():
+    def fail_with_runtime_error():
+        raise RuntimeError("simulated failure")
+
+    definitions = [{
+        "type": "function",
+        "function": {
+            "name": "fail_tool",
+            "description": "test tool that raises an exception",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    }]
+    fake_model = FakeModel([
+        make_assistant(tool_calls=[
+            make_tool_call("runtime-error-call", "fail_tool", "{}")
+        ]),
+        make_assistant("reported tool error"),
+    ])
+
+    (assistant, _usage, rounds, error), messages = run_turn(
+        fake_model,
+        tool_definitions=definitions,
+        tool_handlers={"fail_tool": fail_with_runtime_error},
+    )
+
+    tool_message = get_tool_messages(messages)[0]
+    result = json.loads(tool_message["content"])
+    returned_tool_message = get_tool_messages(fake_model.requests[1]["messages"])[0]
+    assert assistant.content == "reported tool error"
+    assert tool_message["tool_call_id"] == "runtime-error-call"
+    assert result["ok"] is False
+    assert "simulated failure" in result["error"]
+    assert returned_tool_message == tool_message
+    assert rounds == 1
+    assert error is None
+    assert len(fake_model.requests) == 2
+
+
+def test_tool_returning_failure_result_is_passed_to_model_then_loop_finishes():
+    def return_failure_result():
+        return {"ok": False, "error": "simulated failure"}
+
+    definitions = [{
+        "type": "function",
+        "function": {
+            "name": "failure_result_tool",
+            "description": "test tool that returns a failure-shaped result",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    }]
+    fake_model = FakeModel([
+        make_assistant(tool_calls=[
+            make_tool_call("failure-result-call", "failure_result_tool", "{}")
+        ]),
+        make_assistant("reported returned failure result"),
+    ])
+
+    (assistant, _usage, rounds, error), messages = run_turn(
+        fake_model,
+        tool_definitions=definitions,
+        tool_handlers={"failure_result_tool": return_failure_result},
+    )
+
+    tool_message = get_tool_messages(messages)[0]
+    result = json.loads(tool_message["content"])
+    returned_tool_message = get_tool_messages(fake_model.requests[1]["messages"])[0]
+    assert assistant.content == "reported returned failure result"
+    assert tool_message["tool_call_id"] == "failure-result-call"
+    assert result == {
+        "ok": True,
+        "result": {"ok": False, "error": "simulated failure"},
+    }
+    assert returned_tool_message == tool_message
+    assert rounds == 1
+    assert error is None
+    assert len(fake_model.requests) == 2
+
+
 @pytest.mark.parametrize("path", [".env", ".env.local", "files/.env.local"])
 def test_read_file_rejects_env_configuration_files(path):
     _definitions, handlers = register_default_tools()
