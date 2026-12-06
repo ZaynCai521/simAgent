@@ -4,7 +4,7 @@ import math
 import shlex
 from pathlib import Path
 from openai import OpenAI, OpenAIError
-from agent_tools import register_default_tools
+from agent_tools import register_default_tools, validate_tool_arguments
 
 
 def load_dotenv():
@@ -242,6 +242,102 @@ def serialize_assistant_message(assistant_message):
     return message
 
 
+def execute_tool_call(tool_call, tool_definitions, tool_handlers):
+    tool_name = tool_call.function.name
+    try:
+        arguments = json.loads(tool_call.function.arguments)
+        validate_tool_arguments(tool_definitions, tool_name, arguments)
+        result = tool_handlers[tool_name](**arguments)
+        return {"ok": True, "result": result}
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"工具参数不是有效的 JSON：{exc}"}
+    except KeyError:
+        return {"ok": False, "error": f"模型请求了未注册的工具：{tool_name}"}
+    except (OSError, TypeError, ValueError) as exc:
+        return {"ok": False, "error": f"工具参数或执行失败：{exc}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"工具执行失败：{exc}"}
+
+
+def run_tool_loop(
+    messages,
+    prompt,
+    request_fn,
+    tool_definitions,
+    tool_handlers,
+    uploaded_file_ids=None,
+    max_tool_rounds=MAX_TOOL_ROUNDS,
+):
+    """Run model/tool exchanges until a final assistant response is returned."""
+    uploaded_file_ids = uploaded_file_ids or []
+    assistant_message, total_usage, _ = request_fn(
+        build_request_messages(messages, uploaded_file_ids, prompt),
+        tool_definitions,
+    )
+    total_usage = dict(total_usage)
+    append_message(messages, serialize_assistant_message(assistant_message))
+    tool_round = 0
+    loop_error = None
+
+    while assistant_message.tool_calls:
+        if tool_round >= max_tool_rounds:
+            loop_error = f"工具调用超过单轮上限 {max_tool_rounds}，已停止继续执行。"
+            print(f"[tool round {tool_round + 1}/{max_tool_rounds}] {loop_error}")
+            for tool_call in assistant_message.tool_calls:
+                append_message(
+                    messages,
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": json.dumps(
+                            {"ok": False, "error": loop_error}, ensure_ascii=False
+                        ),
+                    },
+                )
+            assistant_message, usage, _ = request_fn(
+                build_request_messages(messages, uploaded_file_ids, prompt)
+            )
+            add_token_usage(total_usage, usage)
+            append_message(messages, serialize_assistant_message(assistant_message))
+            break
+
+        tool_round += 1
+        print(
+            f"[tool round {tool_round}/{max_tool_rounds}] "
+            f"模型请求调用 {len(assistant_message.tool_calls)} 个工具"
+        )
+        for tool_call in assistant_message.tool_calls:
+            tool_name = tool_call.function.name
+            print(f"[tool round {tool_round}] 正在执行 {tool_name}…")
+            result = execute_tool_call(tool_call, tool_definitions, tool_handlers)
+            print(
+                f"[tool round {tool_round}] {tool_name} "
+                f"{'完成' if result['ok'] else '失败'}"
+            )
+            append_message(
+                messages,
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps(result, ensure_ascii=False),
+                },
+            )
+
+        try:
+            assistant_message, usage, _ = request_fn(
+                build_request_messages(messages, uploaded_file_ids, prompt),
+                tool_definitions,
+            )
+            add_token_usage(total_usage, usage)
+        except OpenAIError as exc:
+            loop_error = str(exc)
+            print(f"工具结果已记录，但后续 API 请求失败：{exc}")
+            break
+        append_message(messages, serialize_assistant_message(assistant_message))
+
+    return assistant_message, total_usage, tool_round, loop_error
+
+
 def run_agent():
     tool_definitions, tool_handlers = register_default_tools()
     messages = []
@@ -300,14 +396,20 @@ def run_agent():
                 continue
 
         append_message(messages, {"role": "user", "content": prompt})
-        request_messages = build_request_messages(
-            messages, uploaded_file_ids, prompt
-        )
         # print("[request_messages] 即将发送给 API 的消息：")
-        # print(json.dumps(request_messages, ensure_ascii=False, indent=2))
         try:
-            assistant_message, token_usage, _ = request_chat_completion(
-                request_messages, tool_definitions
+            (
+                assistant_message,
+                total_token_usage,
+                tool_round,
+                tool_loop_error,
+            ) = run_tool_loop(
+                messages=messages,
+                prompt=prompt,
+                request_fn=request_chat_completion,
+                tool_definitions=tool_definitions,
+                tool_handlers=tool_handlers,
+                uploaded_file_ids=uploaded_file_ids,
             )
         except OpenAIError as exc:
             print(f"API 请求失败：{exc}")
@@ -323,94 +425,6 @@ def run_agent():
                 messages=messages,
             )
             continue
-        total_token_usage = dict(token_usage)
-        append_message(messages, serialize_assistant_message(assistant_message))
-        tool_loop_error = None
-        tool_round = 0
-
-        while assistant_message.tool_calls:
-            if tool_round >= MAX_TOOL_ROUNDS:
-                tool_loop_error = f"工具调用超过单轮上限 {MAX_TOOL_ROUNDS}，已停止继续执行。"
-                print(f"[tool round {tool_round + 1}/{MAX_TOOL_ROUNDS}] {tool_loop_error}")
-                # 模型一次需要调用多个工具
-                for tool_call in assistant_message.tool_calls:
-                    append_message(
-                        messages,
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "content": json.dumps(
-                                {"ok": False, "error": tool_loop_error},
-                                ensure_ascii=False,
-                            ),
-                        },
-                    )
-                try:
-                    assistant_message, followup_usage, _ = request_chat_completion(
-                        build_request_messages(messages, uploaded_file_ids, prompt)
-                    )
-                    add_token_usage(total_token_usage, followup_usage)
-                    append_message(
-                        messages, serialize_assistant_message(assistant_message)
-                    )
-                except OpenAIError as exc:
-                    tool_loop_error = f"{tool_loop_error} 最终回复请求失败：{exc}"
-                    print(tool_loop_error)
-                break
-            tool_round += 1
-            print(
-                f"[tool round {tool_round}/{MAX_TOOL_ROUNDS}] "
-                f"模型请求调用 {len(assistant_message.tool_calls)} 个工具"
-            )
-
-            for tool_call in assistant_message.tool_calls:
-                func_name = tool_call.function.name
-                print(f"[tool round {tool_round}] 正在执行 {func_name}…")
-                try:
-                    arguments = json.loads(tool_call.function.arguments)
-                    if not isinstance(arguments, dict):
-                        raise ValueError("工具参数必须是 JSON 对象。")
-                    func = tool_handlers[func_name]
-                    result = func(**arguments)
-                    tool_result = {"ok": True, "result": result}
-                except json.JSONDecodeError as exc:
-                    tool_result = {"ok": False, "error": f"工具参数不是有效的 JSON：{exc}"}
-                except KeyError:
-                    tool_result = {"ok": False, "error": f"模型请求了未注册的工具：{func_name}"}
-                except FileExistsError as exc:
-                    tool_result = {"ok": False, "error": str(exc)}
-                except OSError as exc:
-                    tool_result = {"ok": False, "error": f"文件操作失败：{exc}"}
-                except (TypeError, ValueError) as exc:
-                    tool_result = {"ok": False, "error": f"工具参数无效：{exc}"}
-                except Exception as exc:
-                    tool_result = {"ok": False, "error": f"工具执行失败：{exc}"}
-
-                print(
-                    f"[tool round {tool_round}] {func_name} "
-                    f"{'完成' if tool_result['ok'] else '失败'}"
-                )
-
-                append_message(
-                    messages,
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": json.dumps(tool_result, ensure_ascii=False),
-                    },
-                )
-
-            try:
-                assistant_message, followup_usage, _ = request_chat_completion(
-                    build_request_messages(messages, uploaded_file_ids, prompt),
-                    tool_definitions,
-                )
-                add_token_usage(total_token_usage, followup_usage)
-            except OpenAIError as exc:
-                tool_loop_error = str(exc)
-                print(f"工具结果已记录，但后续 API 请求失败：{exc}")
-                break
-            append_message(messages, serialize_assistant_message(assistant_message))
 
         if assistant_message.content:
             print(assistant_message.content)

@@ -35,6 +35,8 @@ def write_file(filename, content):
 
 def read_file(path):
     file_path = resolve_project_path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"找不到文件：{file_path.relative_to(PROJECT_ROOT)}")
     if not file_path.is_file():
         raise ValueError(f"不是可读取的普通文件：{file_path.relative_to(PROJECT_ROOT)}")
     return file_path.read_text(encoding="utf-8")
@@ -105,10 +107,66 @@ def register_tool(tool_obj, func, tool_definitions, tool_handlers):
                 "type": "object",
                 "properties": tool_obj.properties,
                 "required": tool_obj.required,
+                "additionalProperties": False,
             },
         },
     })
     tool_handlers[tool_obj.name] = func
+
+
+def validate_tool_arguments(tool_definitions, tool_name, arguments):
+    if not isinstance(arguments, dict):
+        raise ValueError("工具参数必须是 JSON 对象。")
+
+    function_definition = next(
+        (
+            definition["function"]
+            for definition in tool_definitions
+            if definition.get("function", {}).get("name") == tool_name
+        ),
+        None,
+    )
+    if function_definition is None:
+        raise KeyError(f"模型请求了未注册的工具：{tool_name}")
+
+    parameters = function_definition["parameters"]
+    properties = parameters.get("properties", {})
+    required = parameters.get("required", [])
+    missing = set(required) - arguments.keys()
+    if missing:
+        raise ValueError(f"缺少必填参数：{sorted(missing)}")
+
+    extra = arguments.keys() - properties.keys()
+    if extra and parameters.get("additionalProperties", False) is False:
+        raise ValueError(f"包含未定义参数：{sorted(extra)}")
+
+    checks = {
+        "string": lambda value: isinstance(value, str),
+        "integer": lambda value: type(value) is int,
+        "number": lambda value: type(value) in (int, float),
+        "boolean": lambda value: isinstance(value, bool),
+        "object": lambda value: isinstance(value, dict),
+        "array": lambda value: isinstance(value, list),
+        "null": lambda value: value is None,
+    }
+    for name, value in arguments.items():
+        property_definition = properties.get(name)
+        if property_definition is None:
+            continue
+        expected = property_definition.get("type")
+        if expected is None:
+            continue
+        expected_types = expected if isinstance(expected, list) else [expected]
+        if not any(
+            checks.get(expected_type, lambda _value: True)(value)
+            for expected_type in expected_types
+        ):
+            raise ValueError(
+                f"参数 {name} 类型错误：期望 {expected_types}，"
+                f"实际为 {type(value).__name__}。"
+            )
+
+    return arguments
 
 
 def register_default_tools():
