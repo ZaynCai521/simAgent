@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import MAX_TOOL_ROUNDS, run_tool_loop
+from agent_config import MAX_TOOL_ROUNDS
+from agent_loop import run_tool_loop
 from agent_tools import register_default_tools
 
 
@@ -138,6 +139,14 @@ def test_tool_failure_is_returned_to_model_then_loop_finishes():
     assert rounds == 1
     assert error is None
     assert len(fake_model.requests) == 2
+
+
+@pytest.mark.parametrize("path", [".env", ".env.local", "files/.env.local"])
+def test_read_file_rejects_env_configuration_files(path):
+    _definitions, handlers = register_default_tools()
+
+    with pytest.raises(PermissionError, match="不允许读取 .env"):
+        handlers["read_file"](path)
 
 
 def test_multiple_tools_in_one_model_response_are_all_executed():

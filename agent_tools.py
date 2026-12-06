@@ -35,10 +35,13 @@ def write_file(filename, content):
 
 def read_file(path):
     file_path = resolve_project_path(path)
+    relative_path = file_path.relative_to(PROJECT_ROOT)
+    if any(part == ".env" or part.startswith(".env.") for part in relative_path.parts):
+        raise PermissionError("出于安全考虑，read_file 不允许读取 .env 配置文件。")
     if not file_path.exists():
-        raise FileNotFoundError(f"找不到文件：{file_path.relative_to(PROJECT_ROOT)}")
+        raise FileNotFoundError(f"找不到文件：{relative_path}")
     if not file_path.is_file():
-        raise ValueError(f"不是可读取的普通文件：{file_path.relative_to(PROJECT_ROOT)}")
+        raise ValueError(f"不是可读取的普通文件：{relative_path}")
     return file_path.read_text(encoding="utf-8")
 
 
